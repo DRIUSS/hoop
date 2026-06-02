@@ -66,9 +66,16 @@ func (m *MockTransport) Close() (error, error) {
 		return nil, nil
 	}
 	m.closed = true
+	// Cancel the context but deliberately do NOT close sendCh/recvCh.
+	// Long-lived helpers (the agent recv loop, the SSH/MySQL bridge
+	// pumps, the demux) send on these channels and only stop when they
+	// observe ctx.Done(). Closing the channels here races those still
+	// in-flight sends — `close()` on a channel another goroutine is
+	// writing to is a data race and can panic. All readers/writers
+	// already select on m.ctx.Done(), so cancellation alone unblocks
+	// them; the channels are reclaimed by GC once the transport is
+	// unreferenced.
 	m.cancel()
-	close(m.sendCh)
-	close(m.recvCh)
 	return nil, nil
 }
 
@@ -79,6 +86,9 @@ func (m *MockTransport) Shutdown() {
 func (m *MockTransport) Inject(pkt *pb.Packet) {
 	select {
 	case m.recvCh <- pkt:
+	case <-m.ctx.Done():
+		// Transport closed/cancelled — drop the inject rather than
+		// block. Bridge pumps racing teardown rely on this.
 	case <-time.After(10 * time.Second):
 		panic(fmt.Sprintf("testutil: inject timed out: type=%s", pkt.Type))
 	}
